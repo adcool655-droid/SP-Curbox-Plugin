@@ -1,6 +1,7 @@
 package dev.adcoller.spgoal
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -17,9 +18,12 @@ import kotlin.concurrent.thread
 
 const val BIND_ACTION = "neth.iecal.curbox.api.BIND"
 const val CONDITION_ID = "sp_study_credit"
+private const val PERMISSION_ACTION = "neth.iecal.curbox.api.REQUEST_PERMISSION"
+private const val REQUEST_APPROVAL = 1
 
 class MainActivity : Activity() {
     private var bound = false
+    private var askIfNeeded = false // one approval prompt per tap on Save
     private lateinit var status: TextView
     private val prefs by lazy { getSharedPreferences("config", MODE_PRIVATE) }
 
@@ -27,16 +31,23 @@ class MainActivity : Activity() {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
             val api = ICurboxApi.Stub.asInterface(service)
             thread {
+                // null means Curbox has not approved this app yet.
                 val result = runCatching {
                     check(api.apiVersion() >= 3) { "Curbox is too old" }
-                    check(api.isGranted) { "Not approved in Curbox" }
-                    api.execute("REGISTER_UNLOCK_CONDITION", Bundle().apply {
+                    if (!api.isGranted) null
+                    else api.execute("REGISTER_UNLOCK_CONDITION", Bundle().apply {
                         putString("id", CONDITION_ID)
                         putString("label", "Spend study time (Super Productivity)")
                         putString("activity", CheckRequirementActivity::class.java.name)
-                    })
+                    }) ?: "FAILED"
                 }.getOrElse { it.message ?: "FAILED" }
-                runOnUiThread { status.text = "Registration: $result" }
+                runOnUiThread {
+                    when {
+                        result != null -> status.text = "Registration: $result"
+                        askIfNeeded -> requestApproval(name.packageName)
+                        else -> status.text = "Not approved in Curbox"
+                    }
+                }
             }
         }
 
@@ -68,6 +79,7 @@ class MainActivity : Activity() {
                 minutes.setText(mins.toString())
                 prefs.edit().putInt("minutes", mins)
                     .putString("group", group.text.toString().trim()).apply()
+                askIfNeeded = true
                 register()
             }
         }
@@ -93,6 +105,23 @@ class MainActivity : Activity() {
         status.text = "Connecting…"
         bound = bindService(Intent(BIND_ACTION).setPackage(pkg), connection, Context.BIND_AUTO_CREATE)
         if (!bound) status.text = "Could not bind to Curbox"
+    }
+
+    // Must be started for a result, or Curbox cannot tell who is asking.
+    private fun requestApproval(pkg: String) {
+        askIfNeeded = false
+        status.text = "Waiting for approval in Curbox…"
+        try {
+            startActivityForResult(Intent(PERMISSION_ACTION).setPackage(pkg), REQUEST_APPROVAL)
+        } catch (e: ActivityNotFoundException) {
+            status.text = "Could not open the Curbox approval screen"
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQUEST_APPROVAL) return
+        if (resultCode == RESULT_OK) register() else status.text = "Not approved in Curbox"
     }
 
     private fun unbind() {
